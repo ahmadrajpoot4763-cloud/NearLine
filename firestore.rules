@@ -1,0 +1,332 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsername(name) {
+      return name is string && name.size() >= 3 && name.size() <= 32 && name.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidReactionEmoji(val) {
+      return val is string && val.size() >= 1 && val.size() <= 16 && val in ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'username', 'bio', 'avatarColor', 'discoverable', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'username', 'bio', 'avatarColor', 'discoverable', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 60
+        && isValidUsername(data.username)
+        && data.bio is string
+        && data.bio.size() <= 120
+        && data.avatarColor is string
+        && data.avatarColor in ['teal', 'slate', 'amber', 'sky', 'rose', 'emerald']
+        && data.discoverable is bool
+        && data.discoverable == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameClaim(data, username) {
+      return data.keys().hasAll(['uid', 'username', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidUsername(data.username)
+        && data.username == username
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendship(data, friendshipId) {
+      return data.keys().hasAll(['id', 'requesterId', 'addresseeId', 'participants', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'requesterId', 'addresseeId', 'participants', 'status', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && data.id == friendshipId
+        && isValidId(data.requesterId)
+        && isValidId(data.addresseeId)
+        && data.requesterId != data.addresseeId
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[1] is string
+        && data.requesterId in data.participants
+        && data.addresseeId in data.participants
+        && data.status is string
+        && data.status in ['pending', 'accepted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, friendshipId, messageId) {
+      return data.keys().hasAll(['id', 'friendshipId', 'senderId', 'receiverId', 'participants', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'friendshipId', 'senderId', 'receiverId', 'participants', 'text', 'imageUrl', 'imagePath', 'reactions', 'createdAt', 'deliveredAt', 'readAt'])
+        && data.id is string
+        && data.id == messageId
+        && data.friendshipId is string
+        && data.friendshipId == friendshipId
+        && isValidId(data.senderId)
+        && isValidId(data.receiverId)
+        && data.senderId != data.receiverId
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[1] is string
+        && data.senderId in data.participants
+        && data.receiverId in data.participants
+        && data.text is string
+        && data.text.size() <= 4000
+        && (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 2048 && data.imageUrl.matches('^https://.*$')))
+        && (!('imagePath' in data) || data.imagePath == null || (data.imagePath is string && data.imagePath.size() >= 1 && data.imagePath.size() <= 512))
+        && (!('reactions' in data) || (
+          data.reactions is map
+          && data.reactions.size() <= 2
+          && data.reactions.keys().hasOnly(data.participants)
+          && (!(data.senderId in data.reactions) || isValidReactionEmoji(data.reactions[data.senderId]))
+          && (!(data.receiverId in data.reactions) || isValidReactionEmoji(data.reactions[data.receiverId]))
+        ))
+        && (data.text.size() >= 1 || ('imageUrl' in data && data.imageUrl is string && data.imageUrl.size() >= 1))
+        && data.createdAt is timestamp
+        && (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp)
+        && (!('readAt' in data) || data.readAt == null || data.readAt is timestamp);
+    }
+
+    match /users/{userId} {
+      // Public directory contains no PII (uid, name, username, bio, avatarColor, discoverable only)
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isVerifiedUser() && existing().discoverable == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/usernames/$(incoming().username))
+        && getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.uid == userId;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().username == existing().username
+        && incoming().discoverable == existing().discoverable
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'bio', 'avatarColor', 'updatedAt']);
+
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && isOwner(userId);
+        allow list: if isSignedIn() && isOwner(userId) && existing().uid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+
+        allow delete: if false;
+      }
+    }
+
+    match /usernames/{username} {
+      allow get: if isVerifiedUser() && isValidUsername(username);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidUsername(username)
+        && isValidUsernameClaim(incoming(), username)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+
+      allow update, delete: if false;
+    }
+
+    match /friendships/{friendshipId} {
+      allow get: if isSignedIn()
+        && isValidId(friendshipId)
+        && (
+          (resource == null && request.auth.uid in friendshipId.split('__'))
+          || (resource != null && request.auth.uid in existing().participants)
+        );
+
+      allow list: if isSignedIn()
+        && request.auth.uid in existing().participants;
+
+      allow create: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && isValidFriendship(incoming(), friendshipId)
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().requesterId))
+        && exists(/databases/$(database)/documents/users/$(incoming().addresseeId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && isValidFriendship(incoming(), friendshipId)
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && request.auth.uid == existing().addresseeId
+        && incoming().id == existing().id
+        && incoming().requesterId == existing().requesterId
+        && incoming().addresseeId == existing().addresseeId
+        && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(friendshipId)
+        && request.auth.uid in existing().participants;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(friendshipId)
+          && isValidId(messageId)
+          && (
+            (resource == null && request.auth.uid in friendshipId.split('__'))
+            || (resource != null && request.auth.uid in existing().participants)
+          );
+
+        allow list: if isSignedIn()
+          && request.auth.uid in existing().participants;
+
+        allow create: if isVerifiedUser()
+          && isValidId(friendshipId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), friendshipId, messageId)
+          && incoming().senderId == request.auth.uid
+          && incoming().createdAt == request.time
+          && (!('deliveredAt' in incoming()) || incoming().deliveredAt == null)
+          && (!('readAt' in incoming()) || incoming().readAt == null)
+          && !('reactions' in incoming())
+          && exists(/databases/$(database)/documents/friendships/$(friendshipId))
+          && get(/databases/$(database)/documents/friendships/$(friendshipId)).data.status == 'accepted'
+          && request.auth.uid in get(/databases/$(database)/documents/friendships/$(friendshipId)).data.participants
+          && incoming().receiverId in get(/databases/$(database)/documents/friendships/$(friendshipId)).data.participants
+          && incoming().participants.hasAll(get(/databases/$(database)/documents/friendships/$(friendshipId)).data.participants)
+          && get(/databases/$(database)/documents/friendships/$(friendshipId)).data.participants.hasAll(incoming().participants);
+
+        allow update: if isVerifiedUser()
+          && isValidId(friendshipId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), friendshipId, messageId)
+          && incoming().id == existing().id
+          && incoming().friendshipId == existing().friendshipId
+          && incoming().senderId == existing().senderId
+          && incoming().receiverId == existing().receiverId
+          && incoming().participants == existing().participants
+          && incoming().text == existing().text
+          && (!('imageUrl' in existing()) ? !('imageUrl' in incoming()) : ('imageUrl' in incoming() && incoming().imageUrl == existing().imageUrl))
+          && (!('imagePath' in existing()) ? !('imagePath' in incoming()) : ('imagePath' in incoming() && incoming().imagePath == existing().imagePath))
+          && incoming().createdAt == existing().createdAt
+          && (
+            (
+              request.auth.uid == existing().receiverId
+              && (!('reactions' in existing()) ? !('reactions' in incoming()) : ('reactions' in incoming() && incoming().reactions == existing().reactions))
+              && (
+                (
+                  (!('deliveredAt' in existing()) || existing().deliveredAt == null)
+                  && incoming().deliveredAt == request.time
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['deliveredAt'])
+                )
+                ||
+                (
+                  (!('readAt' in existing()) || existing().readAt == null)
+                  && incoming().readAt == request.time
+                  && (
+                    (
+                      (!('deliveredAt' in existing()) || existing().deliveredAt == null)
+                      && incoming().deliveredAt == request.time
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['deliveredAt', 'readAt'])
+                    )
+                    ||
+                    (
+                      'deliveredAt' in existing()
+                      && existing().deliveredAt is timestamp
+                      && incoming().deliveredAt == existing().deliveredAt
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['readAt'])
+                    )
+                  )
+                )
+              )
+            )
+            ||
+            (
+              request.auth.uid in existing().participants
+              && incoming().diff(existing()).affectedKeys().hasOnly(['reactions'])
+              && (!('deliveredAt' in existing()) ? !('deliveredAt' in incoming()) : ('deliveredAt' in incoming() && incoming().deliveredAt == existing().deliveredAt))
+              && (!('readAt' in existing()) ? !('readAt' in incoming()) : ('readAt' in incoming() && incoming().readAt == existing().readAt))
+              && (
+                !('reactions' in existing())
+                  ? (incoming().reactions is map && incoming().reactions.size() == 1 && incoming().reactions.keys().hasOnly([request.auth.uid]))
+                  : (incoming().reactions is map && incoming().reactions.diff(existing().reactions).affectedKeys().hasOnly([request.auth.uid]))
+              )
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(friendshipId)
+          && isValidId(messageId)
+          && request.auth.uid in existing().participants;
+      }
+    }
+  }
+}
